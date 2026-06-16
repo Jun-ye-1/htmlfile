@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>海面指尖魔法</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- MediaPipe 库 -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #000;
+        }
+
+        /* 美丽的海面背景图 */
+        .bg-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: url('https://images.unsplash.com/photo-1507525428034-b723cf961d3e?q=80&w=1920&auto=format&fit=crop') no-repeat center center;
+            background-size: cover;
+            z-index: 1;
+        }
+
+        /* 用于绘制轨迹的主画布，全屏覆盖 */
+        #output_canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none; /* 不阻挡鼠标事件 */
+            z-index: 10;
+        }
+
+        /* 左下角的小摄像头预览窗口 */
+        #camera_preview_canvas {
+            position: absolute;
+            bottom: 20px;
+            left: 20px;
+            width: 240px;  /* 稍微改小一点 */
+            height: 135px; /* 16:9 比例 */
+            border-radius: 12px;
+            box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+            z-index: 30;
+            transform: scaleX(-1); /* 镜像显示 */
+            border: 2px solid rgba(255, 255, 255, 0.4);
+            background-color: #000;
+        }
+
+        /* UI 交互层 */
+        #ui-layer {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 40;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            background: rgba(0, 30, 60, 0.6);
+            backdrop-filter: blur(8px);
+            transition: opacity 0.5s ease;
+        }
+
+        .btn-glow {
+            animation: glow 2s infinite alternate;
+        }
+
+        @keyframes glow {
+            from { box-shadow: 0 0 10px #fff, 0 0 20px #00ffff, 0 0 30px #0099ff; }
+            to { box-shadow: 0 0 20px #fff, 0 0 30px #00ffff, 0 0 40px #0099ff; }
+        }
+
+        .hidden {
+            opacity: 0;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- 海面背景 -->
+    <div class="bg-container"></div>
+
+    <!-- 主绘画画布 -->
+    <canvas id="output_canvas"></canvas>
+
+    <!-- 摄像头预览画布 -->
+    <canvas id="camera_preview_canvas"></canvas>
+    
+    <!-- 隐藏的视频源 -->
+    <video id="input_video" style="display:none"></video>
+
+    <!-- UI 交互层 -->
+    <div id="ui-layer">
+        <h1 class="text-white text-5xl font-bold mb-6 tracking-wider text-transparent bg-clip-text bg-gradient-to-r from-cyan-300 to-blue-500 drop-shadow-lg text-center">
+            海面魔法轨迹
+        </h1>
+        <p class="text-gray-200 mb-8 text-lg text-center max-w-md px-4">
+            只要将手出现在摄像头画面中，指尖的移动就会在海面上留下绚丽的轨迹。
+        </p>
+        <button id="start_btn" class="btn-glow px-8 py-4 bg-gradient-to-r from-cyan-500 to-blue-600 rounded-full text-white font-bold text-xl transition transform hover:scale-110 active:scale-95 shadow-2xl">
+            开启摄像头
+        </button>
+        <div id="loading_text" class="text-white mt-6 text-lg hidden animate-pulse">
+            正在加载视觉模型，请稍候...
+        </div>
+    </div>
+
+<script>
+    const videoElement = document.getElementById('input_video');
+    const outputCanvas = document.getElementById('output_canvas');
+    const outputCtx = outputCanvas.getContext('2d');
+    const cameraCanvas = document.getElementById('camera_preview_canvas');
+    const cameraCtx = cameraCanvas.getContext('2d');
+    const uiLayer = document.getElementById('ui-layer');
+    const startBtn = document.getElementById('start_btn');
+    const loadingText = document.getElementById('loading_text');
+
+    let isCameraRunning = false;
+    let trajectoryElements = [];
+    const ELEMENT_LIFETIME = 10000; // 轨迹存活时间：10秒
+
+    // 设置主画布尺寸以填充全屏
+    function resizeCanvas() {
+        outputCanvas.width = window.innerWidth;
+        outputCanvas.height = window.innerHeight;
+    }
+    resizeCanvas();
+    window.addEventListener('resize', resizeCanvas);
+
+    // 轨迹元素基类
+    class TrajectoryElement {
+        constructor(x, y) {
+            this.x = x;
+            this.y = y;
+            this.time = Date.now();
+            this.growthTime = 300;
+        }
+        getAge() { return Date.now() - this.time; }
+        getOpacity(age) {
+            let opacity = 1;
+            const fadeOutDuration = 2000;
+            if (age > ELEMENT_LIFETIME - fadeOutDuration) {
+                opacity = (ELEMENT_LIFETIME - age) / fadeOutDuration;
+            }
+            return Math.max(0, opacity);
+        }
+        getScale(age) {
+            if (age < this.growthTime) {
+                const t = age / this.growthTime;
+                return 1 - Math.pow(1 - t, 3);
+            }
+            return 1;
+        }
+        isAlive() { return this.getAge() < ELEMENT_LIFETIME; }
+    }
+
+    // 元素1：水滴/星星
+    class Star extends TrajectoryElement {
+        constructor(x, y) {
+            super(x, y);
+            this.size = 3 + Math.random() * 6;
+            this.rotation = Math.random() * Math.PI * 2;
+            this.color = `hsla(${190 + Math.random() * 40}, 100%, ${70 + Math.random() * 30}%, 0.8)`; // 偏蓝绿色
+        }
+        draw(ctx) {
+            if (!this.isAlive()) return false;
+            const age = this.getAge();
+            ctx.save();
+            ctx.translate(this.x, this.y);
+            ctx.rotate(this.rotation + age * 0.002);
+            const scale = this.getScale(age) * (1 + Math.sin(age * 0.01) * 0.3);
+            ctx.scale(scale, scale);
+            ctx.globalAlpha = this.getOpacity(age);
+            ctx.fillStyle = this.color;
+            ctx.shadowBlur = 10;
+            ctx.shadowColor = this.color;
+            ctx.beginPath();
+            for (let i = 0; i < 4; i++) { // 四角星
+                ctx.lineTo(Math.cos((i * 90) * Math.PI / 180) * this.size, Math.sin((i * 90) * Math.PI / 180) * this.size);
+                ctx.lineTo(Math.cos((45 + i * 90) * Math.PI / 180) * this.size * 0.3, Math.sin((45 + i * 90) * Math.PI / 180) * this.size * 0.3);
+            }
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+            return true;
+        }
+    }
+
+    // 元素2：海之花
+    class SeaFlower extends TrajectoryElement {
+        constructor(x, y) {
+            super(x, y);
+            this.hue = 200 + Math.random() * 60; // 蓝紫色调
+            this.size = 15 + Math.random() * 20;
+            this.rotation = Math.random() * Math.PI * 2;
+            this.petals = 6;
+        }
+        draw(ctx) {
+            if (!this.isAlive()) return false;
+            const age = this.getAge();
+            ctx.save();
+            ctx.translate(this.x, this.y);
+            ctx.rotate(this.rotation + age * 0.0005);
+            const scale = this.getScale(age);
+            ctx.scale(scale, scale);
+            ctx.globalAlpha = this.getOpacity(age);
+
+            ctx.fillStyle = `hsla(${this.hue}, 80%, 70%, 0.6)`;
+            ctx.strokeStyle = `hsla(${this.hue}, 100%, 80%, 0.9)`;
+            ctx.lineWidth = 1.5;
+            for(let i = 0; i < this.petals; i++) {
+                ctx.rotate((Math.PI * 2) / this.petals);
+                ctx.beginPath();
+                ctx.ellipse(this.size / 2, 0, this.size / 2, this.size / 5, 0, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.stroke();
+            }
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
+            ctx.beginPath();
+            ctx.arc(0, 0, this.size / 4, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+            return true;
+        }
+    }
+
+    // 核心处理逻辑
+    function onResults(results) {
+        // 隐藏 UI，说明视频流已接通
+        if (!isCameraRunning) {
+            isCameraRunning = true;
+            uiLayer.classList.add('hidden');
+        }
+
+        // --- 处理左下角摄像头预览 ---
+        cameraCanvas.width = results.image.width;
+        cameraCanvas.height = results.image.height;
+        cameraCtx.save();
+        cameraCtx.clearRect(0, 0, cameraCanvas.width, cameraCanvas.height);
+        // 绘制视频原图
+        cameraCtx.drawImage(results.image, 0, 0, cameraCanvas.width, cameraCanvas.height);
+
+        let indexTipPos = null;
+
+        // 如果检测到手部
+        if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+            // 默认取第一只手
+            const landmarks = results.multiHandLandmarks[0];
+            
+            // 在预览窗口中画出骨架（绿色表示正在追踪）
+            drawConnectors(cameraCtx, landmarks, HAND_CONNECTIONS, { color: '#00FF00', lineWidth: 2 });
+            drawLandmarks(cameraCtx, landmarks, { color: '#FF0000', lineWidth: 1, radius: 2 });
+
+            // 无论什么手势，始终获取食指指尖 (标号 8) 的位置
+            const indexTip = landmarks[8];
+            
+            // 将 0~1 的归一化坐标转换为屏幕坐标
+            // 这里的 x 使用 (1 - x) 是因为前置摄像头默认是镜像的，需要翻转回来匹配屏幕上的感觉
+            const screenX = (1 - indexTip.x) * outputCanvas.width;
+            const screenY = indexTip.y * outputCanvas.height;
+            indexTipPos = { x: screenX, y: screenY };
+        }
+        cameraCtx.restore();
+
+        // --- 处理主屏幕轨迹绘制 ---
+        // 每一帧清除一次主画布，实现动画效果
+        outputCtx.clearRect(0, 0, outputCanvas.width, outputCanvas.height);
+
+        // 如果检测到了指尖位置，则添加新轨迹元素
+        if (indexTipPos) {
+            const lastElement = trajectoryElements[trajectoryElements.length - 1];
+            // 计算与上一个元素的距离，避免原地产生过多元素
+            const dist = lastElement ? Math.hypot(lastElement.x - indexTipPos.x, lastElement.y - indexTipPos.y) : Infinity;
+            
+            if (dist > 15) { // 每移动 15px 添加一个新元素
+                const rand = Math.random();
+                if (rand < 0.7) {
+                    trajectoryElements.push(new Star(indexTipPos.x, indexTipPos.y));
+                } else {
+                    trajectoryElements.push(new SeaFlower(indexTipPos.x, indexTipPos.y));
+                }
+            }
+
+            // 画一个光标圆点，提示当前指尖的具体位置
+            outputCtx.beginPath();
+            outputCtx.arc(indexTipPos.x, indexTipPos.y, 8, 0, Math.PI * 2);
+            outputCtx.fillStyle = "rgba(255, 255, 255, 0.8)";
+            outputCtx.shadowBlur = 15;
+            outputCtx.shadowColor = "#00FFFF";
+            outputCtx.fill();
+        }
+
+        // 重新绘制并过滤掉过期的元素
+        outputCtx.save();
+        let aliveElements = [];
+        for (let el of trajectoryElements) {
+            if (el.draw(outputCtx)) {
+                aliveElements.push(el);
+            }
+        }
+        trajectoryElements = aliveElements;
+        outputCtx.restore();
+    }
+
+    // 初始化 AI 模型
+    const hands = new Hands({locateFile: (file) => {
+        return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+    }});
+    
+    hands.setOptions({
+        maxNumHands: 1, // 只处理一只手
+        modelComplexity: 1,
+        minDetectionConfidence: 0.6,
+        minTrackingConfidence: 0.6
+    });
+    
+    hands.onResults(onResults);
+
+    // 启动流程
+    startBtn.addEventListener('click', () => {
+        startBtn.style.display = 'none';
+        loadingText.classList.remove('hidden');
+
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 640,
+            height: 360
+        });
+
+        camera.start().catch(err => {
+            alert('摄像头启动失败，请检查浏览器权限。');
+            startBtn.style.display = 'block';
+            loadingText.classList.add('hidden');
+        });
+    });
+</script>
+</body>
+</html>

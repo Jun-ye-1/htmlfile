@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>全屏AR指尖魔法</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- MediaPipe 库 -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #111;
+        }
+
+        /* 用于绘制视频和轨迹的主画布，全屏覆盖 */
+        #output_canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 10;
+        }
+
+        /* UI 交互层 */
+        #ui-layer {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 40;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            background: rgba(0, 0, 0, 0.7);
+            backdrop-filter: blur(10px);
+            transition: opacity 0.5s ease;
+        }
+
+        .btn-glow {
+            animation: glow 2s infinite alternate;
+        }
+
+        @keyframes glow {
+            from { box-shadow: 0 0 10px #fff, 0 0 20px #ff00ff, 0 0 30px #9900ff; }
+            to { box-shadow: 0 0 20px #fff, 0 0 30px #ff00ff, 0 0 40px #9900ff; }
+        }
+
+        .hidden {
+            opacity: 0;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- 主绘画画布 (显示摄像头全屏内容 + 绘画轨迹) -->
+    <canvas id="output_canvas"></canvas>
+    
+    <!-- 隐藏的视频源，仅供模型读取数据 -->
+    <video id="input_video" style="display:none"></video>
+
+    <!-- UI 交互层 -->
+    <div id="ui-layer">
+        <h1 class="text-white text-5xl font-bold mb-6 tracking-wider text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-pink-500 drop-shadow-lg text-center">
+            全屏 AR 魔法画笔
+        </h1>
+        <p class="text-gray-200 mb-8 text-lg text-center max-w-md px-4">
+            摄像头将全屏开启。挥动您的指尖，在真实世界中画出绚丽的光影和花朵。
+        </p>
+        <button id="start_btn" class="btn-glow px-8 py-4 bg-gradient-to-r from-purple-500 to-pink-600 rounded-full text-white font-bold text-xl transition transform hover:scale-110 active:scale-95 shadow-2xl">
+            启动 AR 镜头
+        </button>
+        <div id="loading_text" class="text-white mt-6 text-lg hidden animate-pulse">
+            正在初始化空间视觉系统，请稍候...
+        </div>
+    </div>
+
+<script>
+    const videoElement = document.getElementById('input_video');
+    const outputCanvas = document.getElementById('output_canvas');
+    const outputCtx = outputCanvas.getContext('2d');
+    const uiLayer = document.getElementById('ui-layer');
+    const startBtn = document.getElementById('start_btn');
+    const loadingText = document.getElementById('loading_text');
+
+    let isCameraRunning = false;
+    let trajectoryElements = [];
+    const ELEMENT_LIFETIME = 5000; // 轨迹存活时间改为 5 秒
+    let previousTipPos = null; // 记录上一帧的指尖位置，用于插值填补空隙
+
+    // 设置主画布尺寸以填充全屏
+    function resizeCanvas() {
+        outputCanvas.width = window.innerWidth;
+        outputCanvas.height = window.innerHeight;
+    }
+    resizeCanvas();
+    window.addEventListener('resize', resizeCanvas);
+
+    // 轨迹元素基类
+    class TrajectoryElement {
+        constructor(x, y) {
+            this.x = x;
+            this.y = y;
+            this.time = Date.now();
+            this.growthTime = 300;
+        }
+        getAge() { return Date.now() - this.time; }
+        getOpacity(age) {
+            let opacity = 1;
+            const fadeOutDuration = 2000;
+            if (age > ELEMENT_LIFETIME - fadeOutDuration) {
+                opacity = (ELEMENT_LIFETIME - age) / fadeOutDuration;
+            }
+            return Math.max(0, opacity);
+        }
+        getScale(age) {
+            if (age < this.growthTime) {
+                const t = age / this.growthTime;
+                return 1 - Math.pow(1 - t, 3);
+            }
+            return 1;
+        }
+        isAlive() { return this.getAge() < ELEMENT_LIFETIME; }
+    }
+
+    // 元素1：五角星 (新添加)
+    class Pentagram extends TrajectoryElement {
+        constructor(x, y) {
+            super(x, y);
+            this.size = 5 + Math.random() * 7; // 增大了五角星尺寸
+            this.rotation = Math.random() * Math.PI * 2;
+            // 随机生成鲜艳的七彩颜色
+            this.color = `hsla(${Math.random() * 360}, 100%, 65%, 0.8)`; 
+        }
+        draw(ctx) {
+            if (!this.isAlive()) return false;
+            const age = this.getAge();
+            ctx.save();
+            ctx.translate(this.x, this.y);
+            ctx.rotate(this.rotation + age * 0.003); // 五角星自转快一点
+            const scale = this.getScale(age) * (1 + Math.sin(age * 0.015) * 0.4); // 闪烁也快一点
+            ctx.scale(scale, scale);
+            ctx.globalAlpha = this.getOpacity(age);
+            
+            ctx.fillStyle = this.color;
+            ctx.shadowBlur = 10;
+            ctx.shadowColor = this.color;
+            
+            // 绘制标准五角星路径
+            ctx.beginPath();
+            for (let i = 0; i < 5; i++) {
+                ctx.lineTo(Math.cos((18 + i * 72) * Math.PI / 180) * this.size, 
+                           Math.sin((18 + i * 72) * Math.PI / 180) * this.size);
+                ctx.lineTo(Math.cos((54 + i * 72) * Math.PI / 180) * this.size * 0.4, 
+                           Math.sin((54 + i * 72) * Math.PI / 180) * this.size * 0.4);
+            }
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+            return true;
+        }
+    }
+
+    // 元素2：七彩光斑/星星 (原四角星光，颜色改为七彩)
+    class Star extends TrajectoryElement {
+        constructor(x, y) {
+            super(x, y);
+            this.size = 4 + Math.random() * 6; // 增大了四角星光尺寸
+            this.rotation = Math.random() * Math.PI * 2;
+            // 七彩颜色
+            this.color = `hsla(${Math.random() * 360}, 100%, 70%, 0.9)`; 
+        }
+        draw(ctx) {
+            if (!this.isAlive()) return false;
+            const age = this.getAge();
+            ctx.save();
+            ctx.translate(this.x, this.y);
+            ctx.rotate(this.rotation + age * 0.002);
+            const scale = this.getScale(age) * (1 + Math.sin(age * 0.01) * 0.3);
+            ctx.scale(scale, scale);
+            ctx.globalAlpha = this.getOpacity(age);
+            ctx.fillStyle = this.color;
+            ctx.shadowBlur = 15;
+            ctx.shadowColor = this.color;
+            ctx.beginPath();
+            for (let i = 0; i < 4; i++) { // 四角星光
+                ctx.lineTo(Math.cos((i * 90) * Math.PI / 180) * this.size, Math.sin((i * 90) * Math.PI / 180) * this.size);
+                ctx.lineTo(Math.cos((45 + i * 90) * Math.PI / 180) * this.size * 0.3, Math.sin((45 + i * 90) * Math.PI / 180) * this.size * 0.3);
+            }
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+            return true;
+        }
+    }
+
+    // 元素3：光之花瓣 (颜色改为七彩，尺寸减小50%)
+    class LightFlower extends TrajectoryElement {
+        constructor(x, y) {
+            super(x, y);
+            this.hue = Math.random() * 360; // 0-360 全色域，实现七彩炫色
+            this.size = 7.5 + Math.random() * 12.5; // 尺寸从 15-40 缩小到大约 7.5-20 (缩小约50%)
+            this.rotation = Math.random() * Math.PI * 2;
+            this.petals = 5;
+        }
+        draw(ctx) {
+            if (!this.isAlive()) return false;
+            const age = this.getAge();
+            ctx.save();
+            ctx.translate(this.x, this.y);
+            ctx.rotate(this.rotation + age * 0.001);
+            const scale = this.getScale(age);
+            ctx.scale(scale, scale);
+            ctx.globalAlpha = this.getOpacity(age);
+
+            ctx.fillStyle = `hsla(${this.hue}, 90%, 70%, 0.7)`;
+            ctx.strokeStyle = `hsla(${this.hue}, 100%, 85%, 1)`;
+            ctx.lineWidth = 1.5;
+            for(let i = 0; i < this.petals; i++) {
+                ctx.rotate((Math.PI * 2) / this.petals);
+                ctx.beginPath();
+                ctx.ellipse(this.size / 2, 0, this.size / 2, this.size / 5, 0, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.stroke();
+            }
+            ctx.fillStyle = '#FFF';
+            ctx.shadowBlur = 10;
+            ctx.shadowColor = '#FFF';
+            ctx.beginPath();
+            ctx.arc(0, 0, this.size / 5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+            return true;
+        }
+    }
+
+    // 核心处理逻辑
+    function onResults(results) {
+        // 隐藏 UI，说明视频流已接通
+        if (!isCameraRunning) {
+            isCameraRunning = true;
+            uiLayer.classList.add('hidden');
+        }
+
+        const videoWidth = results.image.width;
+        const videoHeight = results.image.height;
+        const canvasWidth = outputCanvas.width;
+        const canvasHeight = outputCanvas.height;
+
+        // --- 计算铺满屏幕 (object-fit: cover) 的缩放和平移参数 ---
+        const videoRatio = videoWidth / videoHeight;
+        const canvasRatio = canvasWidth / canvasHeight;
+
+        let renderWidth, renderHeight, offsetX, offsetY;
+
+        if (canvasRatio > videoRatio) {
+            // 屏幕比视频宽，视频需要按屏幕宽度缩放，高度会超出去，上下居中裁剪
+            renderWidth = canvasWidth;
+            renderHeight = canvasWidth / videoRatio;
+            offsetX = 0;
+            offsetY = (canvasHeight - renderHeight) / 2;
+        } else {
+            // 屏幕比视频窄（例如手机竖屏），视频按屏幕高度缩放，宽度超出去，左右居中裁剪
+            renderHeight = canvasHeight;
+            renderWidth = canvasHeight * videoRatio;
+            offsetX = (canvasWidth - renderWidth) / 2;
+            offsetY = 0;
+        }
+
+        outputCtx.clearRect(0, 0, canvasWidth, canvasHeight);
+
+        // 1. 将原视频帧绘制到全屏
+        outputCtx.drawImage(results.image, offsetX, offsetY, renderWidth, renderHeight);
+
+        let indexTipPos = null;
+
+        // 如果检测到手部
+        if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+            const landmarks = results.multiHandLandmarks[0];
+            
+            // 坐标转换函数：将模型输出的 0~1 坐标转换为匹配全屏裁剪后的真实屏幕坐标
+            const getRealPos = (landmark) => {
+                return {
+                    x: offsetX + landmark.x * renderWidth,
+                    y: offsetY + landmark.y * renderHeight
+                };
+            };
+
+            // 绘制全息科技感手部骨架
+            outputCtx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
+            outputCtx.lineWidth = 3;
+            // 因为 MediaPipe 未提供直接连线的工具数组，我们手动连线
+            const HAND_CONNECTIONS_ARRAY = [
+                [0, 1], [1, 2], [2, 3], [3, 4], // 大拇指
+                [0, 5], [5, 6], [6, 7], [7, 8], // 食指
+                [5, 9], [9, 10], [10, 11], [11, 12], // 中指
+                [9, 13], [13, 14], [14, 15], [15, 16], // 无名指
+                [13, 17], [0, 17], [17, 18], [18, 19], [19, 20] // 小拇指和手掌
+            ];
+
+            for (const connection of HAND_CONNECTIONS_ARRAY) {
+                const p1 = getRealPos(landmarks[connection[0]]);
+                const p2 = getRealPos(landmarks[connection[1]]);
+                outputCtx.beginPath();
+                outputCtx.moveTo(p1.x, p1.y);
+                outputCtx.lineTo(p2.x, p2.y);
+                outputCtx.stroke();
+            }
+
+            // 绘制关节点
+            outputCtx.fillStyle = '#00FFFF';
+            for (const lm of landmarks) {
+                const p = getRealPos(lm);
+                outputCtx.beginPath();
+                outputCtx.arc(p.x, p.y, 4, 0, 2 * Math.PI);
+                outputCtx.fill();
+            }
+
+            // 获取食指指尖位置 (标号 8)
+            indexTipPos = getRealPos(landmarks[8]);
+        } else {
+            // 如果没有检测到手，清空上一帧位置，避免跳跃连线
+            previousTipPos = null;
+        }
+
+        // --- 处理轨迹绘制 ---
+        if (indexTipPos) {
+            // 使用插值算法解决“不跟手”：手指移动快时，自动在两帧之间补齐轨迹元素
+            const dist = previousTipPos ? Math.hypot(previousTipPos.x - indexTipPos.x, previousTipPos.y - indexTipPos.y) : 0;
+            
+            const spacing = 12; // 轨迹元素生成的基准间距
+            const steps = previousTipPos ? Math.max(1, Math.floor(dist / spacing)) : 1;
+
+            if (!previousTipPos || dist >= spacing) {
+                for (let i = 1; i <= steps; i++) {
+                    const interpX = previousTipPos ? previousTipPos.x + (indexTipPos.x - previousTipPos.x) * (i / steps) : indexTipPos.x;
+                    const interpY = previousTipPos ? previousTipPos.y + (indexTipPos.y - previousTipPos.y) * (i / steps) : indexTipPos.y;
+
+                    const rand = Math.random();
+                    if (rand < 0.4) {
+                        trajectoryElements.push(new Pentagram(interpX, interpY)); // 40% 概率出五角星
+                    } else if (rand < 0.7) {
+                        trajectoryElements.push(new Star(interpX, interpY)); // 30% 概率出四角星光
+                    } else {
+                        trajectoryElements.push(new LightFlower(interpX, interpY)); // 30% 概率出花朵
+                    }
+                }
+                // 更新上一帧位置为指尖最新位置
+                previousTipPos = { x: indexTipPos.x, y: indexTipPos.y };
+            }
+
+            // 画一个高亮的魔法笔触点
+            outputCtx.beginPath();
+            outputCtx.arc(indexTipPos.x, indexTipPos.y, 10, 0, Math.PI * 2);
+            outputCtx.fillStyle = "rgba(255, 255, 255, 0.9)";
+            outputCtx.shadowBlur = 20;
+            outputCtx.shadowColor = "#FF00FF";
+            outputCtx.fill();
+        }
+
+        // 渲染并管理所有存活的轨迹元素
+        outputCtx.save();
+        let aliveElements = [];
+        for (let el of trajectoryElements) {
+            if (el.draw(outputCtx)) {
+                aliveElements.push(el);
+            }
+        }
+        trajectoryElements = aliveElements;
+        outputCtx.restore();
+    }
+
+    // 初始化 AI 模型
+    const hands = new Hands({locateFile: (file) => {
+        return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+    }});
+    
+    // 为了提高追踪速度体验，可以尝试稍微降低判定置信度
+    hands.setOptions({
+        maxNumHands: 1, // 只处理一只手
+        modelComplexity: 0, // 将模型复杂度降为 0 (最快)，极大降低延迟，提升跟手速度
+        minDetectionConfidence: 0.5, // 稍微降低以更快检测到手
+        minTrackingConfidence: 0.5,  // 稍微降低以更不容易丢失追踪
+        selfieMode: true 
+    });
+    
+    hands.onResults(onResults);
+
+    // 启动流程
+    startBtn.addEventListener('click', () => {
+        startBtn.style.display = 'none';
+        loadingText.classList.remove('hidden');
+
+        // 使用较高分辨率获取更清晰的全屏画质
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 1280,
+            height: 720
+        });
+
+        camera.start().catch(err => {
+            alert('摄像头启动失败，请检查浏览器权限。');
+            startBtn.style.display = 'block';
+            loadingText.classList.add('hidden');
+        });
+    });
+</script>
+</body>
+</html>
